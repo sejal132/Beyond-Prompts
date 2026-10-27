@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { usePinch } from "@use-gesture/react";
 
 interface ResponseBlockProps {
   text: string;
@@ -21,81 +20,116 @@ interface DeepDivePosition {
 function ResponseBlock({ text }: ResponseBlockProps) {
   const [displayedText, setDisplayedText] = useState(text);
 
-  const [gesture, setGesture] = useState(
-    "No gesture detected"
-  );
+  const [gesture, setGesture] = useState("No gesture detected");
 
-  const [isTransforming, setIsTransforming] =
-    useState(false);
+  const [isTransforming, setIsTransforming] = useState(false);
 
   // --------------------------------------------------
   // Lasso
   // --------------------------------------------------
 
-  const [selectedWordIndexes, setSelectedWordIndexes] =
-    useState<number[]>([]);
+  const [selectedWordIndexes, setSelectedWordIndexes] = useState<number[]>([]);
 
-  const [lassoPoints, setLassoPoints] =
-    useState<Point[]>([]);
+  const [lassoPoints, setLassoPoints] = useState<Point[]>([]);
 
-  const [isLassoing, setIsLassoing] =
-    useState(false);
+  const [isLassoing, setIsLassoing] = useState(false);
 
   // --------------------------------------------------
   // Deep Dive
   // --------------------------------------------------
 
-  const [deepDiveText, setDeepDiveText] =
-    useState("");
+  const [deepDiveText, setDeepDiveText] = useState("");
 
-  const [isElaborating, setIsElaborating] =
-    useState(false);
+  const [isElaborating, setIsElaborating] = useState(false);
 
   const [deepDivePosition, setDeepDivePosition] =
     useState<DeepDivePosition | null>(null);
 
-  const [showDeepDive, setShowDeepDive] =
-    useState(false);
+  const [showDeepDive, setShowDeepDive] = useState(false);
 
   // --------------------------------------------------
   // Pinch refs
   // --------------------------------------------------
 
-  const startDistance = useRef(0);
-  const latestDistance = useRef(0);
+  // One classifier owns all two-finger gestures.
+  const twoFinger = useRef<{
+    start: [Point, Point];
+    latest: [Point, Point];
+    mode: "pending" | "pinch" | "swipe";
+  } | null>(null);
+  const ignoreRemainingTouches = useRef(false);
+
+  const historyRef = useRef({ past: [] as string[], future: [] as string[] });
+  const displayedTextRef = useRef(text);
+  const busyRef = useRef(false);
+  const commitText = (next: string) => {
+    const previous = displayedTextRef.current;
+    if (next === previous) return;
+    historyRef.current = {
+      past: [...historyRef.current.past, previous],
+      future: [],
+    };
+    displayedTextRef.current = next;
+    setDisplayedText(next);
+  };
+  const undo = () => {
+    if (busyRef.current || !historyRef.current.past.length) return;
+    const previous =
+      historyRef.current.past[historyRef.current.past.length - 1];
+    historyRef.current = {
+      past: historyRef.current.past.slice(0, -1),
+      future: [displayedTextRef.current, ...historyRef.current.future],
+    };
+    displayedTextRef.current = previous;
+    setDisplayedText(previous);
+    setShowDeepDive(false);
+    setSelectedWordIndexes([]);
+    setGesture("UNDO → Previous version restored");
+  };
+  const redo = () => {
+    if (busyRef.current || !historyRef.current.future.length) return;
+    const next = historyRef.current.future[0];
+    historyRef.current = {
+      past: [...historyRef.current.past, displayedTextRef.current],
+      future: historyRef.current.future.slice(1),
+    };
+    displayedTextRef.current = next;
+    setDisplayedText(next);
+    setShowDeepDive(false);
+    setSelectedWordIndexes([]);
+    setGesture("REDO → Change reapplied");
+  };
 
   // --------------------------------------------------
   // Scrub refs
   // --------------------------------------------------
 
-  const scrubDirection =
-    useRef<"left" | "right" | null>(null);
+  const scrubDirection = useRef<"left" | "right" | null>(null);
 
-  const scrubDirectionChanges =
-    useRef(0);
+  const scrubDirectionChanges = useRef(0);
 
-  const scrubSegmentStartX =
-    useRef(0);
+  const scrubSegmentStartX = useRef(0);
 
-  const scrubDetected =
-    useRef(false);
+  const scrubDetected = useRef(false);
 
   // --------------------------------------------------
   // DOM refs
   // --------------------------------------------------
 
-  const responseRef =
-    useRef<HTMLDivElement>(null);
+  const responseRef = useRef<HTMLDivElement>(null);
 
-  const wordRefs =
-    useRef<(HTMLSpanElement | null)[]>([]);
+  const wordRefs = useRef<(HTMLSpanElement | null)[]>([]);
 
   // --------------------------------------------------
   // Reset when a new response arrives
   // --------------------------------------------------
 
   useEffect(() => {
+    displayedTextRef.current = text;
     setDisplayedText(text);
+    historyRef.current = { past: [], future: [] };
+    twoFinger.current = null;
+    ignoreRemainingTouches.current = false;
 
     setLassoPoints([]);
     setSelectedWordIndexes([]);
@@ -116,8 +150,7 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Words
   // --------------------------------------------------
 
-  const words =
-    displayedText.split(/\s+/);
+  const words = displayedText.split(/\s+/);
 
   // --------------------------------------------------
   // Close Deep Dive
@@ -129,119 +162,70 @@ function ResponseBlock({ text }: ResponseBlockProps) {
     setDeepDivePosition(null);
     setSelectedWordIndexes([]);
 
-    setGesture(
-      "Deep Dive closed"
-    );
+    setGesture("Deep Dive closed");
   };
 
   // --------------------------------------------------
   // Deep Dive position
   // --------------------------------------------------
 
-  const calculateDeepDivePosition = (
-    indexes: number[]
-  ) => {
-    if (
-      !responseRef.current ||
-      indexes.length === 0
-    ) {
+  const calculateDeepDivePosition = (indexes: number[]) => {
+    if (!responseRef.current || indexes.length === 0) {
       return null;
     }
 
-    const responseRect =
-      responseRef.current.getBoundingClientRect();
+    const responseRect = responseRef.current.getBoundingClientRect();
 
     const selectedRects = indexes
-      .map((index) =>
-        wordRefs.current[index]?.getBoundingClientRect()
-      )
-      .filter(
-        (rect): rect is DOMRect =>
-          rect !== undefined
-      );
+      .map((index) => wordRefs.current[index]?.getBoundingClientRect())
+      .filter((rect): rect is DOMRect => rect !== undefined);
 
     if (selectedRects.length === 0) {
       return null;
     }
 
-    const selectionLeft = Math.min(
-      ...selectedRects.map((rect) => rect.left)
-    );
+    const selectionLeft = Math.min(...selectedRects.map((rect) => rect.left));
 
-    const selectionRight = Math.max(
-      ...selectedRects.map((rect) => rect.right)
-    );
+    const selectionRight = Math.max(...selectedRects.map((rect) => rect.right));
 
-    const selectionTop = Math.min(
-      ...selectedRects.map((rect) => rect.top)
-    );
+    const selectionTop = Math.min(...selectedRects.map((rect) => rect.top));
 
     const selectionBottom = Math.max(
-      ...selectedRects.map((rect) => rect.bottom)
+      ...selectedRects.map((rect) => rect.bottom),
     );
 
     const CARD_WIDTH = 300;
     const CARD_HEIGHT = 230;
     const GAP = 12;
 
-    const selectionCenter =
-      (selectionLeft + selectionRight) / 2;
+    const selectionCenter = (selectionLeft + selectionRight) / 2;
 
-    let left =
-      selectionCenter -
-      responseRect.left -
-      CARD_WIDTH / 2;
+    let left = selectionCenter - responseRect.left - CARD_WIDTH / 2;
 
     const MIN_LEFT = 8;
 
-    const MAX_LEFT = Math.max(
-      8,
-      responseRect.width -
-        CARD_WIDTH -
-        8
-    );
+    const MAX_LEFT = Math.max(8, responseRect.width - CARD_WIDTH - 8);
 
-    left = Math.max(
-      MIN_LEFT,
-      Math.min(left, MAX_LEFT)
-    );
+    left = Math.max(MIN_LEFT, Math.min(left, MAX_LEFT));
 
-    const spaceBelow =
-      window.innerHeight -
-      selectionBottom;
+    const spaceBelow = window.innerHeight - selectionBottom;
 
-    const spaceAbove =
-      selectionTop;
+    const spaceAbove = selectionTop;
 
     let top: number;
 
-    let placement:
-      | "above"
-      | "below";
+    let placement: "above" | "below";
 
-    if (
-      spaceBelow >= CARD_HEIGHT + GAP ||
-      spaceBelow >= spaceAbove
-    ) {
-      top =
-        selectionBottom -
-        responseRect.top +
-        GAP;
+    if (spaceBelow >= CARD_HEIGHT + GAP || spaceBelow >= spaceAbove) {
+      top = selectionBottom - responseRect.top + GAP;
 
       placement = "below";
     } else {
-      top =
-        selectionTop -
-        responseRect.top -
-        CARD_HEIGHT -
-        GAP;
+      top = selectionTop - responseRect.top - CARD_HEIGHT - GAP;
 
       placement = "above";
 
-      top = Math.max(
-        8,
-        top
-      );
+      top = Math.max(8, top);
     }
 
     return {
@@ -255,17 +239,13 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Pinch transformation
   // --------------------------------------------------
 
-  const transformText = async (
-    action: TransformAction
-  ) => {
-    if (
-      isTransforming ||
-      isElaborating
-    ) {
+  const transformText = async (action: TransformAction) => {
+    if (isTransforming || isElaborating) {
       return;
     }
 
     try {
+      busyRef.current = true;
       setIsTransforming(true);
 
       setShowDeepDive(false);
@@ -275,64 +255,43 @@ function ResponseBlock({ text }: ResponseBlockProps) {
       setLassoPoints([]);
 
       if (action === "condense") {
-        setGesture(
-          "Condensing..."
-        );
+        setGesture("Condensing...");
       } else {
-        setGesture(
-          "Expanding..."
-        );
+        setGesture("Expanding...");
       }
 
-      const result = await fetch(
-        "/api/transform",
-        {
-          method: "POST",
+      const result = await fetch("/api/transform", {
+        method: "POST",
 
-          headers: {
-            "Content-Type":
-              "application/json",
-          },
+        headers: {
+          "Content-Type": "application/json",
+        },
 
-          body: JSON.stringify({
-            text: displayedText,
-            action,
-          }),
-        }
-      );
+        body: JSON.stringify({
+          text: displayedText,
+          action,
+        }),
+      });
 
       if (!result.ok) {
-        throw new Error(
-          "Failed to transform text"
-        );
+        throw new Error("Failed to transform text");
       }
 
-      const data =
-        await result.json();
+      const data = await result.json();
 
-      setDisplayedText(
-        data.text
-      );
+      commitText(data.text);
 
       if (action === "condense") {
-        setGesture(
-          "PINCH IN → Condensed"
-        );
+        setGesture("PINCH IN → Condensed");
       } else {
-        setGesture(
-          "PINCH OUT → Expanded"
-        );
+        setGesture("PINCH OUT → Expanded");
       }
     } catch (error) {
-      console.error(
-        "Transformation error:",
-        error
-      );
+      console.error("Transformation error:", error);
 
-      setGesture(
-        "Transformation failed"
-      );
+      setGesture("Transformation failed");
     } finally {
+      busyRef.current = false;
       setIsTransforming(false);
     }
   };
@@ -341,87 +300,54 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Elaborate
   // --------------------------------------------------
 
-  const elaborateSelection = async (
-    indexes: number[]
-  ) => {
-    if (
-      indexes.length === 0 ||
-      isElaborating
-    ) {
+  const elaborateSelection = async (indexes: number[]) => {
+    if (indexes.length === 0 || isElaborating) {
       return;
     }
 
-    const selectedText =
-      indexes
-        .map((index) => words[index])
-        .join(" ");
+    const selectedText = indexes.map((index) => words[index]).join(" ");
 
     try {
       setIsElaborating(true);
 
       setDeepDiveText("");
 
-      const position =
-        calculateDeepDivePosition(
-          indexes
-        );
+      const position = calculateDeepDivePosition(indexes);
 
-      setDeepDivePosition(
-        position
-      );
+      setDeepDivePosition(position);
 
       setShowDeepDive(true);
 
-      setGesture(
-        "Exploring..."
-      );
+      setGesture("Exploring...");
 
-      const result = await fetch(
-        "/api/elaborate",
-        {
-          method: "POST",
+      const result = await fetch("/api/elaborate", {
+        method: "POST",
 
-          headers: {
-            "Content-Type":
-              "application/json",
-          },
+        headers: {
+          "Content-Type": "application/json",
+        },
 
-          body: JSON.stringify({
-            selectedText,
-            context: displayedText,
-          }),
-        }
-      );
+        body: JSON.stringify({
+          selectedText,
+          context: displayedText,
+        }),
+      });
 
       if (!result.ok) {
-        throw new Error(
-          "Failed to elaborate"
-        );
+        throw new Error("Failed to elaborate");
       }
 
-      const data =
-        await result.json();
+      const data = await result.json();
 
-      setDeepDiveText(
-        data.text
-      );
+      setDeepDiveText(data.text);
 
-      setGesture(
-        "Deep Dive ready"
-      );
+      setGesture("Deep Dive ready");
     } catch (error) {
-      console.error(
-        "Elaboration error:",
-        error
-      );
+      console.error("Elaboration error:", error);
 
-      setDeepDiveText(
-        "Unable to load this explanation."
-      );
+      setDeepDiveText("Unable to load this explanation.");
 
-      setGesture(
-        "Deep Dive failed"
-      );
+      setGesture("Deep Dive failed");
     } finally {
       setIsElaborating(false);
     }
@@ -432,14 +358,12 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // --------------------------------------------------
 
   const rewriteText = async () => {
-    if (
-      isTransforming ||
-      isElaborating
-    ) {
+    if (isTransforming || isElaborating) {
       return;
     }
 
     try {
+      busyRef.current = true;
       setIsTransforming(true);
 
       // Rewrite replaces the whole response,
@@ -450,150 +374,57 @@ function ResponseBlock({ text }: ResponseBlockProps) {
       setSelectedWordIndexes([]);
       setLassoPoints([]);
 
-      setGesture(
-        "Rewriting..."
-      );
+      setGesture("Rewriting...");
 
-      const result = await fetch(
-        "/api/rewrite",
-        {
-          method: "POST",
+      const result = await fetch("/api/rewrite", {
+        method: "POST",
 
-          headers: {
-            "Content-Type":
-              "application/json",
-          },
+        headers: {
+          "Content-Type": "application/json",
+        },
 
-          body: JSON.stringify({
-            text: displayedText,
-          }),
-        }
-      );
+        body: JSON.stringify({
+          text: displayedText,
+        }),
+      });
 
       if (!result.ok) {
-        throw new Error(
-          "Failed to rewrite text"
-        );
+        throw new Error("Failed to rewrite text");
       }
 
-      const data =
-        await result.json();
+      const data = await result.json();
 
-      setDisplayedText(
-        data.text
-      );
+      commitText(data.text);
 
-      setGesture(
-        "SCRUB → Rewritten"
-      );
+      setGesture("SCRUB → Rewritten");
     } catch (error) {
-      console.error(
-        "Rewrite error:",
-        error
-      );
+      console.error("Rewrite error:", error);
 
-      setGesture(
-        "Rewrite failed"
-      );
+      setGesture("Rewrite failed");
     } finally {
+      busyRef.current = false;
       setIsTransforming(false);
     }
   };
 
   // --------------------------------------------------
-  // Pinch detection
-  // --------------------------------------------------
-
-  const bindPinch =
-    usePinch(
-      ({
-        first,
-        last,
-        da: [distance],
-      }) => {
-        if (
-          isTransforming ||
-          isElaborating
-        ) {
-          return;
-        }
-
-        if (first) {
-          setIsLassoing(false);
-          setLassoPoints([]);
-
-          scrubDetected.current =
-            false;
-
-          startDistance.current =
-            distance;
-
-          latestDistance.current =
-            distance;
-
-          setGesture(
-            "Pinching..."
-          );
-
-          return;
-        }
-
-        if (!last) {
-          latestDistance.current =
-            distance;
-
-          return;
-        }
-
-        const start =
-          startDistance.current;
-
-        const end =
-          latestDistance.current;
-
-        if (start === 0) {
-          return;
-        }
-
-        const ratio =
-          end / start;
-
-        if (ratio > 1.15) {
-          transformText(
-            "expand"
-          );
-        } else if (
-          ratio < 0.85
-        ) {
-          transformText(
-            "condense"
-          );
-        }
-      }
-    );
+  // Two-finger gesture classification is handled by touch events below.
 
   // --------------------------------------------------
   // Coordinates
   // --------------------------------------------------
 
-  const getRelativePoint = (
-    touch: React.Touch
-  ): Point | null => {
+  const getRelativePoint = (touch: React.Touch): Point | null => {
     if (!responseRef.current) {
       return null;
     }
 
-    const rect =
-      responseRef.current.getBoundingClientRect();
+    const rect = responseRef.current.getBoundingClientRect();
 
     return {
-      x:
-        touch.clientX -
-        rect.left,
+      x: touch.clientX - rect.left,
 
-      y:
-        touch.clientY -
-        rect.top,
+      y: touch.clientY - rect.top,
     };
   };
 
@@ -601,91 +432,52 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Distance
   // --------------------------------------------------
 
-  const getDistance = (
-    point1: Point,
-    point2: Point
-  ) => {
-    const deltaX =
-      point2.x - point1.x;
+  const getDistance = (point1: Point, point2: Point) => {
+    const deltaX = point2.x - point1.x;
 
-    const deltaY =
-      point2.y - point1.y;
+    const deltaY = point2.y - point1.y;
 
-    return Math.sqrt(
-      deltaX * deltaX +
-        deltaY * deltaY
-    );
+    return Math.sqrt(deltaX * deltaX + deltaY * deltaY);
   };
 
   // --------------------------------------------------
   // Closed lasso
   // --------------------------------------------------
 
-  const isLassoClosed = (
-    points: Point[]
-  ) => {
+  const isLassoClosed = (points: Point[]) => {
     if (points.length < 10) {
       return false;
     }
 
-    const firstPoint =
-      points[0];
+    const firstPoint = points[0];
 
-    const lastPoint =
-      points[
-        points.length - 1
-      ];
+    const lastPoint = points[points.length - 1];
 
-    const closingDistance =
-      getDistance(
-        firstPoint,
-        lastPoint
-      );
+    const closingDistance = getDistance(firstPoint, lastPoint);
 
-    return (
-      closingDistance <= 50
-    );
+    return closingDistance <= 50;
   };
 
   // --------------------------------------------------
   // Point inside polygon
   // --------------------------------------------------
 
-  const isPointInsidePolygon = (
-    point: Point,
-    polygon: Point[]
-  ) => {
+  const isPointInsidePolygon = (point: Point, polygon: Point[]) => {
     let inside = false;
 
-    const { x, y } =
-      point;
+    const { x, y } = point;
 
-    for (
-      let i = 0,
-        j =
-          polygon.length - 1;
-      i < polygon.length;
-      j = i++
-    ) {
-      const xi =
-        polygon[i].x;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const xi = polygon[i].x;
 
-      const yi =
-        polygon[i].y;
+      const yi = polygon[i].y;
 
-      const xj =
-        polygon[j].x;
+      const xj = polygon[j].x;
 
-      const yj =
-        polygon[j].y;
+      const yj = polygon[j].y;
 
       const intersects =
-        yi > y !== yj > y &&
-        x <
-          ((xj - xi) *
-            (y - yi)) /
-            (yj - yi) +
-            xi;
+        yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi;
 
       if (intersects) {
         inside = !inside;
@@ -699,56 +491,38 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Words inside lasso
   // --------------------------------------------------
 
-  const findWordsInsideLasso = (
-    polygon: Point[]
-  ) => {
+  const findWordsInsideLasso = (polygon: Point[]) => {
     if (!responseRef.current) {
       return [];
     }
 
-    const responseRect =
-      responseRef.current.getBoundingClientRect();
+    const responseRect = responseRef.current.getBoundingClientRect();
 
-    const selectedIndexes:
-      number[] = [];
+    const selectedIndexes: number[] = [];
 
-    wordRefs.current.forEach(
-      (
-        wordElement,
-        index
-      ) => {
-        if (!wordElement) {
-          return;
-        }
-
-        const wordRect =
-          wordElement.getBoundingClientRect();
-
-        const centerX =
-          wordRect.left +
-          wordRect.width / 2 -
-          responseRect.left;
-
-        const centerY =
-          wordRect.top +
-          wordRect.height / 2 -
-          responseRect.top;
-
-        if (
-          isPointInsidePolygon(
-            {
-              x: centerX,
-              y: centerY,
-            },
-            polygon
-          )
-        ) {
-          selectedIndexes.push(
-            index
-          );
-        }
+    wordRefs.current.forEach((wordElement, index) => {
+      if (!wordElement) {
+        return;
       }
-    );
+
+      const wordRect = wordElement.getBoundingClientRect();
+
+      const centerX = wordRect.left + wordRect.width / 2 - responseRect.left;
+
+      const centerY = wordRect.top + wordRect.height / 2 - responseRect.top;
+
+      if (
+        isPointInsidePolygon(
+          {
+            x: centerX,
+            y: centerY,
+          },
+          polygon,
+        )
+      ) {
+        selectedIndexes.push(index);
+      }
+    });
 
     return selectedIndexes;
   };
@@ -757,70 +531,42 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // Scrub detection
   // --------------------------------------------------
 
-  const updateScrubDetection = (
-    point: Point
-  ) => {
-    const MIN_SEGMENT_DISTANCE =
-      35;
+  const updateScrubDetection = (point: Point) => {
+    const MIN_SEGMENT_DISTANCE = 35;
 
-    const dx =
-      point.x -
-      scrubSegmentStartX.current;
+    const dx = point.x - scrubSegmentStartX.current;
 
-    if (
-      Math.abs(dx) <
-      MIN_SEGMENT_DISTANCE
-    ) {
+    if (Math.abs(dx) < MIN_SEGMENT_DISTANCE) {
       return;
     }
 
-    const newDirection:
-      | "left"
-      | "right" =
-      dx > 0
-        ? "right"
-        : "left";
+    const newDirection: "left" | "right" = dx > 0 ? "right" : "left";
 
     // First meaningful movement
     // establishes initial direction.
-    if (
-      scrubDirection.current ===
-      null
-    ) {
-      scrubDirection.current =
-        newDirection;
+    if (scrubDirection.current === null) {
+      scrubDirection.current = newDirection;
 
-      scrubSegmentStartX.current =
-        point.x;
+      scrubSegmentStartX.current = point.x;
 
       return;
     }
 
     // Continue travelling in same direction.
-    if (
-      newDirection ===
-      scrubDirection.current
-    ) {
+    if (newDirection === scrubDirection.current) {
       return;
     }
 
     // Direction reversed.
-    scrubDirectionChanges.current +=
-      1;
+    scrubDirectionChanges.current += 1;
 
-    scrubDirection.current =
-      newDirection;
+    scrubDirection.current = newDirection;
 
-    scrubSegmentStartX.current =
-      point.x;
+    scrubSegmentStartX.current = point.x;
 
     // Three reversals = scrub.
-    if (
-      scrubDirectionChanges.current >=
-      3
-    ) {
-      scrubDetected.current =
-        true;
+    if (scrubDirectionChanges.current >= 3) {
+      scrubDetected.current = true;
 
       setIsLassoing(false);
       setLassoPoints([]);
@@ -831,246 +577,197 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   };
 
   // --------------------------------------------------
+  // --------------------------------------------------
+  // Two-finger tracking (pinch versus horizontal swipe)
+  // --------------------------------------------------
+  const touchPair = (touches: React.TouchList): [Point, Point] | null => {
+    if (touches.length !== 2) return null;
+    const a = getRelativePoint(touches[0]);
+    const b = getRelativePoint(touches[1]);
+    return a && b ? [a, b] : null;
+  };
+
+  const trackTwoFingers = (touches: React.TouchList) => {
+    const pair = touchPair(touches);
+    if (!pair) return;
+    if (!twoFinger.current) {
+      twoFinger.current = { start: pair, latest: pair, mode: "pending" };
+      setGesture("Two-finger gesture detected...");
+      return;
+    }
+    const session = twoFinger.current;
+    session.latest = pair;
+    const startDist = getDistance(...session.start);
+    const endDist = getDistance(...pair);
+    const distChange = endDist - startDist;
+    const dx1 = pair[0].x - session.start[0].x;
+    const dx2 = pair[1].x - session.start[1].x;
+    const dy1 = pair[0].y - session.start[0].y;
+    const dy2 = pair[1].y - session.start[1].y;
+    if (session.mode === "pending") {
+      // Lock classification to prevent a swipe becoming a pinch midway.
+      if (Math.abs(distChange) > Math.max(25, startDist * 0.12)) {
+        session.mode = "pinch";
+        setGesture("Pinching...");
+      } else if (
+        Math.abs(dx1) > 35 &&
+        Math.abs(dx2) > 35 &&
+        Math.sign(dx1) === Math.sign(dx2) &&
+        Math.abs(dy1) < 35 &&
+        Math.abs(dy2) < 35 &&
+        Math.abs(distChange) < 25
+      ) {
+        session.mode = "swipe";
+        setGesture("Two-finger swipe...");
+      }
+    }
+  };
+
+  const finishTwoFingers = () => {
+    const session = twoFinger.current;
+    twoFinger.current = null;
+    if (!session) return;
+    if (busyRef.current || isElaborating) return;
+    const startDist = getDistance(...session.start);
+    const endDist = getDistance(...session.latest);
+    const ratio = startDist ? endDist / startDist : 1;
+    if (session.mode === "pinch") {
+      if (ratio > 1.15) void transformText("expand");
+      else if (ratio < 0.85) void transformText("condense");
+      else setGesture("Pinch too small — try again");
+    } else if (session.mode === "swipe") {
+      const dx1 = session.latest[0].x - session.start[0].x;
+      const dx2 = session.latest[1].x - session.start[1].x;
+      const dy1 = session.latest[0].y - session.start[0].y;
+      const dy2 = session.latest[1].y - session.start[1].y;
+      if (
+        Math.abs(dx1) >= 80 &&
+        Math.abs(dx2) >= 80 &&
+        Math.sign(dx1) === Math.sign(dx2) &&
+        Math.abs(dy1) < 35 &&
+        Math.abs(dy2) < 35 &&
+        Math.abs(endDist - startDist) < 25
+      ) {
+        if (dx1 < 0) undo();
+        else redo();
+      } else setGesture("Swipe too short — try again");
+    } else setGesture("Gesture not recognized");
+  };
+
+  // --------------------------------------------------
   // Touch start
   // --------------------------------------------------
-
-  const handleTouchStart = (
-    event:
-      React.TouchEvent<HTMLDivElement>
-  ) => {
-    // More than one finger means pinch.
-    if (
-      event.touches.length >
-      1
-    ) {
+  const handleTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length >= 2) {
+      ignoreRemainingTouches.current = true;
       setIsLassoing(false);
       setLassoPoints([]);
-
+      scrubDetected.current = false;
+      if (event.touches.length === 2) trackTwoFingers(event.touches);
+      else twoFinger.current = null;
       return;
     }
-
-    if (
-      isTransforming ||
-      isElaborating
-    ) {
+    if (ignoreRemainingTouches.current || isTransforming || isElaborating)
       return;
-    }
-
-    const point =
-      getRelativePoint(
-        event.touches[0]
-      );
-
-    if (!point) {
-      return;
-    }
-
-    // Reset scrub detector.
-    scrubDirection.current =
-      null;
-
-    scrubDirectionChanges.current =
-      0;
-
-    scrubSegmentStartX.current =
-      point.x;
-
-    scrubDetected.current =
-      false;
-
-    // Starting a new gesture closes
-    // an existing Deep Dive.
+    const point = getRelativePoint(event.touches[0]);
+    if (!point) return;
+    scrubDirection.current = null;
+    scrubDirectionChanges.current = 0;
+    scrubSegmentStartX.current = point.x;
+    scrubDetected.current = false;
     setShowDeepDive(false);
     setDeepDiveText("");
     setDeepDivePosition(null);
     setSelectedWordIndexes([]);
-
     setIsLassoing(true);
-
-    setLassoPoints([
-      point
-    ]);
-
-    setGesture(
-      "Drawing..."
-    );
+    setLassoPoints([point]);
+    setGesture("Drawing...");
   };
 
-  // --------------------------------------------------
-  // Touch move
-  // --------------------------------------------------
-
-  const handleTouchMove = (
-    event:
-      React.TouchEvent<HTMLDivElement>
-  ) => {
+  const handleTouchMove = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length >= 2) {
+      if (event.touches.length === 2) trackTwoFingers(event.touches);
+      return;
+    }
     if (
-      event.touches.length >
-      1
-    ) {
-      setIsLassoing(false);
-      setLassoPoints([]);
-
+      ignoreRemainingTouches.current ||
+      scrubDetected.current ||
+      isTransforming
+    )
       return;
-    }
-
-    if (
-      scrubDetected.current
-    ) {
-      return;
-    }
-
-    const point =
-      getRelativePoint(
-        event.touches[0]
-      );
-
-    if (!point) {
-      return;
-    }
-
-    // Check scrub before treating
-    // movement as lasso.
-    updateScrubDetection(
-      point
-    );
-
-    if (
-      scrubDetected.current
-    ) {
-      return;
-    }
-
-    if (isLassoing) {
-      setLassoPoints(
-        (currentPoints) => [
-          ...currentPoints,
-          point,
-        ]
-      );
-    }
+    const point = getRelativePoint(event.touches[0]);
+    if (!point) return;
+    updateScrubDetection(point);
+    if (scrubDetected.current) return;
+    if (isLassoing) setLassoPoints((current) => [...current, point]);
   };
 
-  // --------------------------------------------------
-  // Touch end
-  // --------------------------------------------------
-
-  const handleTouchEnd =
-    () => {
-      // Scrub already won gesture classification.
-      if (
-        scrubDetected.current
-      ) {
-        setIsLassoing(false);
-        setLassoPoints([]);
-
-        return;
-      }
-
-      if (!isLassoing) {
-        return;
-      }
-
+  const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (ignoreRemainingTouches.current) {
+      if (twoFinger.current && event.touches.length < 2) finishTwoFingers();
+      if (event.touches.length === 0) ignoreRemainingTouches.current = false;
       setIsLassoing(false);
-
-      if (
-        lassoPoints.length <
-        10
-      ) {
-        setLassoPoints([]);
-
-        setGesture(
-          "Gesture not recognized"
-        );
-
-        return;
-      }
-
-      if (
-        !isLassoClosed(
-          lassoPoints
-        )
-      ) {
-        setGesture(
-          "Lasso not closed"
-        );
-
-        setTimeout(() => {
-          setLassoPoints([]);
-        }, 500);
-
-        return;
-      }
-
-      const selectedIndexes =
-        findWordsInsideLasso(
-          lassoPoints
-        );
-
-      if (
-        selectedIndexes.length ===
-        0
-      ) {
-        setGesture(
-          "No text selected"
-        );
-
-        setLassoPoints([]);
-
-        return;
-      }
-
-      setSelectedWordIndexes(
-        selectedIndexes
-      );
-
       setLassoPoints([]);
+      return;
+    }
+    if (scrubDetected.current) {
+      setIsLassoing(false);
+      setLassoPoints([]);
+      return;
+    }
+    if (!isLassoing || event.touches.length > 0) return;
+    setIsLassoing(false);
+    if (lassoPoints.length < 10) {
+      setLassoPoints([]);
+      setGesture("Gesture not recognized");
+      return;
+    }
+    if (!isLassoClosed(lassoPoints)) {
+      setGesture("Lasso not closed");
+      setTimeout(() => setLassoPoints([]), 500);
+      return;
+    }
+    const indexes = findWordsInsideLasso(lassoPoints);
+    if (!indexes.length) {
+      setGesture("No text selected");
+      setLassoPoints([]);
+      return;
+    }
+    setSelectedWordIndexes(indexes);
+    setLassoPoints([]);
+    void elaborateSelection(indexes);
+  };
 
-      elaborateSelection(
-        selectedIndexes
-      );
-    };
+  const handleTouchCancel = (event: React.TouchEvent<HTMLDivElement>) => {
+    twoFinger.current = null;
+    if (event.touches.length === 0) ignoreRemainingTouches.current = false;
+    setIsLassoing(false);
+    setLassoPoints([]);
+  };
 
   // --------------------------------------------------
   // Lasso SVG path
   // --------------------------------------------------
 
-  const createLassoPath =
-    () => {
-      if (
-        lassoPoints.length ===
-        0
-      ) {
-        return "";
-      }
+  const createLassoPath = () => {
+    if (lassoPoints.length === 0) {
+      return "";
+    }
 
-      const firstPoint =
-        lassoPoints[0];
+    const firstPoint = lassoPoints[0];
 
-      let path =
-        `M ${firstPoint.x} ${firstPoint.y}`;
+    let path = `M ${firstPoint.x} ${firstPoint.y}`;
 
-      for (
-        let i = 1;
-        i <
-        lassoPoints.length;
-        i++
-      ) {
-        path +=
-          ` L ${lassoPoints[i].x} ${lassoPoints[i].y}`;
-      }
+    for (let i = 1; i < lassoPoints.length; i++) {
+      path += ` L ${lassoPoints[i].x} ${lassoPoints[i].y}`;
+    }
 
-      if (
-        !isLassoing &&
-        isLassoClosed(
-          lassoPoints
-        )
-      ) {
-        path += " Z";
-      }
+    if (!isLassoing && isLassoClosed(lassoPoints)) {
+      path += " Z";
+    }
 
-      return path;
-    };
+    return path;
+  };
 
   // --------------------------------------------------
   // UI
@@ -1079,125 +776,79 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   return (
     <>
       <div
-        {...bindPinch()}
         ref={responseRef}
-        className={`response-block ${
-          isTransforming
-            ? "transforming"
-            : ""
-        }`}
+        className={`response-block ${isTransforming ? "transforming" : ""}`}
         style={{
           touchAction: "none",
         }}
-        onTouchStart={
-          handleTouchStart
-        }
-        onTouchMove={
-          handleTouchMove
-        }
-        onTouchEnd={
-          handleTouchEnd
-        }
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
       >
         <div className="response-text">
-          {words.map(
-            (word, index) => (
-              <span
-                key={`${word}-${index}`}
-                ref={(element) => {
-                  wordRefs.current[
-                    index
-                  ] = element;
-                }}
-                className={
-                  selectedWordIndexes.includes(
-                    index
-                  )
-                    ? "selected-word"
-                    : ""
-                }
-              >
-                {word}
-                {index <
-                words.length - 1
-                  ? " "
-                  : ""}
-              </span>
-            )
-          )}
+          {words.map((word, index) => (
+            <span
+              key={`${word}-${index}`}
+              ref={(element) => {
+                wordRefs.current[index] = element;
+              }}
+              className={
+                selectedWordIndexes.includes(index) ? "selected-word" : ""
+              }
+            >
+              {word}
+              {index < words.length - 1 ? " " : ""}
+            </span>
+          ))}
         </div>
 
         {/* Lasso drawing */}
 
-        {lassoPoints.length >
-          0 && (
-          <svg
-            className="lasso-overlay"
-          >
-            <path
-              d={
-                createLassoPath()
-              }
-              className="lasso-path"
-            />
+        {lassoPoints.length > 0 && (
+          <svg className="lasso-overlay">
+            <path d={createLassoPath()} className="lasso-path" />
           </svg>
         )}
 
         {/* Floating Deep Dive */}
 
-        {showDeepDive &&
-          deepDivePosition && (
-            <div
-              className={`deep-dive-popover ${deepDivePosition.placement}`}
-              style={{
-                top:
-                  deepDivePosition.top,
+        {showDeepDive && deepDivePosition && (
+          <div
+            className={`deep-dive-popover ${deepDivePosition.placement}`}
+            style={{
+              top: deepDivePosition.top,
 
-                left:
-                  deepDivePosition.left,
-              }}
-              onTouchStart={(
-                event
-              ) => {
-                event.stopPropagation();
-              }}
-            >
-              <div className="deep-dive-header">
-                <span className="deep-dive-title">
-                  Deep Dive
-                </span>
+              left: deepDivePosition.left,
+            }}
+            onTouchStart={(event) => {
+              event.stopPropagation();
+            }}
+          >
+            <div className="deep-dive-header">
+              <span className="deep-dive-title">Deep Dive</span>
 
-                <button
-                  className="deep-dive-close"
-                  onClick={
-                    closeDeepDive
-                  }
-                  aria-label="Close Deep Dive"
-                >
-                  ×
-                </button>
-              </div>
-
-              <div className="deep-dive-content">
-                {isElaborating ? (
-                  <div className="deep-dive-loading">
-                    Exploring...
-                  </div>
-                ) : (
-                  <div className="deep-dive-text">
-                    {
-                      deepDiveText
-                    }
-                  </div>
-                )}
-              </div>
+              <button
+                className="deep-dive-close"
+                onClick={closeDeepDive}
+                aria-label="Close Deep Dive"
+              >
+                ×
+              </button>
             </div>
-          )}
+
+            <div className="deep-dive-content">
+              {isElaborating ? (
+                <div className="deep-dive-loading">Exploring...</div>
+              ) : (
+                <div className="deep-dive-text">{deepDiveText}</div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
-      <p className="gesture-status">
-        {gesture}
-      </p>
+      <p className="gesture-status">{gesture}</p>
     </>
   );
 }
