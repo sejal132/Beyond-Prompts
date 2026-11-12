@@ -20,9 +20,26 @@ interface DeepDivePosition {
 function ResponseBlock({ text }: ResponseBlockProps) {
   const [displayedText, setDisplayedText] = useState(text);
 
-  const [gesture, setGesture] = useState("No gesture detected");
+  const [gesture, setGesture] = useState("");
 
   const [isTransforming, setIsTransforming] = useState(false);
+
+  // Status feedback disappears after a short pause; no permanent "no gesture" label.
+  useEffect(() => {
+    if (!gesture) return;
+    const timer = window.setTimeout(() => setGesture(""), 3200);
+    return () => window.clearTimeout(timer);
+  }, [gesture]);
+
+  // Smart Reading Anchor: stores a word rather than a fragile pixel offset.
+  const readingAnchorRef = useRef<number | null>(null);
+  const [readingAnchor, setReadingAnchor] = useState<number | null>(null);
+  const [showResume, setShowResume] = useState(false);
+  const lastScrollRef = useRef({ y: 0, time: 0 });
+  const dwellTimerRef = useRef<number | null>(null);
+  const anchorLockedRef = useRef(false);
+  const navigatingBackRef = useRef(false);
+  const resumeTimerRef = useRef<number | null>(null);
 
   // --------------------------------------------------
   // Lasso
@@ -127,6 +144,12 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   useEffect(() => {
     displayedTextRef.current = text;
     setDisplayedText(text);
+    readingAnchorRef.current = null;
+    anchorLockedRef.current = false;
+    if (dwellTimerRef.current !== null) window.clearTimeout(dwellTimerRef.current);
+    dwellTimerRef.current = null;
+    setReadingAnchor(null);
+    setShowResume(false);
     historyRef.current = { past: [], future: [] };
     twoFinger.current = null;
     ignoreRemainingTouches.current = false;
@@ -151,6 +174,117 @@ function ResponseBlock({ text }: ResponseBlockProps) {
   // --------------------------------------------------
 
   const words = displayedText.split(/\s+/);
+
+  // --------------------------------------------------
+  // Smart Reading Anchor: confirm reading after a stationary dwell.
+  // Fast travel toward the composer freezes the last confirmed anchor.
+  // --------------------------------------------------
+  useEffect(() => {
+    const clearDwell = () => {
+      if (dwellTimerRef.current !== null) {
+        window.clearTimeout(dwellTimerRef.current);
+        dwellTimerRef.current = null;
+      }
+    };
+
+    const onScroll = () => {
+      const response = responseRef.current;
+      if (!response || navigatingBackRef.current) return;
+
+      const now = performance.now();
+      const y = window.scrollY;
+      const previous = lastScrollRef.current;
+      const elapsed = now - previous.time;
+      const dy = y - previous.y;
+      const speed = elapsed > 0 ? Math.abs(dy) / elapsed : 0;
+      lastScrollRef.current = { y, time: now };
+
+      const rect = response.getBoundingClientRect();
+      const vh = window.innerHeight;
+      const isBelowResponse = rect.bottom < vh * 0.48;
+      const isReadingResponse = rect.top < vh * 0.65 && rect.bottom > vh * 0.65;
+
+      // Do not let a quick trip to the composer replace a valid anchor.
+      // Large jumps cover scrollbar dragging as well as fast touch scrolling.
+      if (readingAnchorRef.current !== null && dy > 0 &&
+          (speed > 1.1 || dy > 110)) {
+        anchorLockedRef.current = true;
+      }
+
+      // Moving upward into the response signals a new reading session.
+      // A fast downward trip remains protected until the user deliberately
+      // settles on another passage (not at the end near the composer).
+      if (dy < -8 && isReadingResponse) {
+        anchorLockedRef.current = false;
+      }
+
+      clearDwell();
+      if (isReadingResponse && !busyRef.current) {
+        // The timer restarts on every scroll event. Only a real pause counts.
+        dwellTimerRef.current = window.setTimeout(() => {
+          dwellTimerRef.current = null;
+          if (navigatingBackRef.current || busyRef.current) return;
+          const currentRect = response.getBoundingClientRect();
+          if (!(currentRect.top < vh * 0.65 && currentRect.bottom > vh * 0.65)) return;
+          // Never replace an anchor with the last lines of the response while
+          // the user is travelling to the composer.
+          if (anchorLockedRef.current && currentRect.bottom < vh * 1.15) return;
+
+          const targetY = vh * 0.43;
+          let bestIndex: number | null = null;
+          let bestDistance = Infinity;
+          wordRefs.current.forEach((element, index) => {
+            if (!element) return;
+            const r = element.getBoundingClientRect();
+            if (r.bottom < vh * 0.2 || r.top > vh * 0.7) return;
+            const distance = Math.abs((r.top + r.bottom) / 2 - targetY);
+            if (distance < bestDistance) {
+              bestDistance = distance;
+              bestIndex = index;
+            }
+          });
+          if (bestIndex !== null) {
+            readingAnchorRef.current = bestIndex;
+            anchorLockedRef.current = false;
+            setReadingAnchor(bestIndex);
+          }
+        }, 1200);
+      }
+
+      setShowResume(isBelowResponse && readingAnchorRef.current !== null);
+    };
+
+    lastScrollRef.current = { y: window.scrollY, time: performance.now() };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    onScroll();
+    return () => {
+      clearDwell();
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [displayedText]);
+
+  useEffect(() => () => {
+    if (resumeTimerRef.current !== null) window.clearTimeout(resumeTimerRef.current);
+    if (dwellTimerRef.current !== null) window.clearTimeout(dwellTimerRef.current);
+  }, []);
+
+  const resumeReading = () => {
+    const index = readingAnchorRef.current;
+    if (index === null) return;
+    const element = wordRefs.current[index];
+    if (!element) return;
+    navigatingBackRef.current = true;
+    setShowResume(false);
+    element.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (resumeTimerRef.current !== null) window.clearTimeout(resumeTimerRef.current);
+    resumeTimerRef.current = window.setTimeout(() => {
+      navigatingBackRef.current = false;
+      anchorLockedRef.current = false;
+      lastScrollRef.current = { y: window.scrollY, time: performance.now() };
+    }, 1000);
+  };
 
   // --------------------------------------------------
   // Close Deep Dive
@@ -826,7 +960,7 @@ function ResponseBlock({ text }: ResponseBlockProps) {
             }}
           >
             <div className="deep-dive-header">
-              <span className="deep-dive-title">Deep Dive</span>
+              <span className="deep-dive-title">Explaining selected text</span>
 
               <button
                 className="deep-dive-close"
@@ -839,7 +973,7 @@ function ResponseBlock({ text }: ResponseBlockProps) {
 
             <div className="deep-dive-content">
               {isElaborating ? (
-                <div className="deep-dive-loading">Exploring...</div>
+                <div className="deep-dive-loading" role="status"><span className="loading-dot" aria-hidden="true" /> Finding more detail...</div>
               ) : (
                 <div className="deep-dive-text">{deepDiveText}</div>
               )}
@@ -848,7 +982,34 @@ function ResponseBlock({ text }: ResponseBlockProps) {
         )}
       </div>
 
-      <p className="gesture-status">{gesture}</p>
+      {showResume && readingAnchor !== null && (
+        <button
+          type="button"
+          onClick={resumeReading}
+          aria-label="Resume reading where you left off"
+          style={{
+            position: "fixed",
+            right: 16,
+            bottom: 90,
+            width: "auto",
+            maxWidth: "calc(100vw - 32px)",
+            marginTop: 0,
+            zIndex: 1000,
+            border: "1px solid #cbd5e1",
+            borderRadius: 999,
+            padding: "12px 16px",
+            background: "#ffffff",
+            color: "#0f172a",
+            boxShadow: "0 4px 16px rgba(0,0,0,.14)",
+            fontSize: 14,
+            fontWeight: 600,
+          }}
+        >
+          ↖ Resume reading
+        </button>
+      )}
+
+      {gesture && <p className="gesture-status" role="status" aria-live="polite">{gesture}</p>}
     </>
   );
 }
